@@ -1237,6 +1237,59 @@ func TestFlareSolverrModeRecoversFromDamagedStoredCookies(t *testing.T) {
 	}
 }
 
+func TestBuildProxyIdentityPreservesRoutingAffinity(t *testing.T) {
+	cipher, err := security.NewCipher("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint, err := cipher.Encrypt("socks5h://AppsGlobal.{account}:test@resin:2260")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := []domain.Node{
+		{ID: 1, Name: "first", Scope: domain.ScopeBuild, Enabled: true, Health: 1, EncryptedProxyURL: endpoint},
+		{ID: 2, Name: "second", Scope: domain.ScopeBuild, Enabled: true, Health: 1, EncryptedProxyURL: endpoint},
+	}
+	manager := NewManager(egressRepositoryTestStub{nodes: nodes}, cipher)
+	for _, tt := range []struct {
+		name         string
+		credential   accountdomain.Credential
+		wantAffinity string
+		wantAccount  string
+	}{
+		{"Build OAuth", accountdomain.Credential{ID: 42, Provider: accountdomain.ProviderBuild, AuthType: accountdomain.AuthTypeOAuth}, "grok_build_42", "grok-42"},
+		{"linked Build OAuth", accountdomain.Credential{ID: 42, Provider: accountdomain.ProviderBuild, AuthType: accountdomain.AuthTypeOAuth, EgressIdentity: "sso_shared"}, "sso_shared", "sso_shared"},
+		{"unknown authentication", accountdomain.Credential{ID: 42, Provider: accountdomain.ProviderBuild}, "grok_build_42", "grok_build_42"},
+		{"legacy provider default", accountdomain.Credential{ID: 42, AuthType: accountdomain.AuthTypeOAuth}, "grok_build_42", "grok_build_42"},
+		{"other provider", accountdomain.Credential{ID: 42, Provider: accountdomain.ProviderWeb, AuthType: accountdomain.AuthTypeSSO}, "grok_web_42", "grok_web_42"},
+		{"bootstrap", accountdomain.Credential{Provider: accountdomain.ProviderBuild, AuthType: accountdomain.AuthTypeOAuth}, "", "grok_build_bootstrap"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := WithCredential(context.Background(), tt.credential)
+			affinity := AccountFromContext(ctx)
+			if affinity != tt.wantAffinity {
+				t.Fatalf("account affinity = %q, want %q", affinity, tt.wantAffinity)
+			}
+			wantIsolation := tt.wantAffinity
+			if affinity == "" {
+				affinity = "bootstrap"
+				wantIsolation = "grok_build_bootstrap"
+			}
+			if isolation := isolationAccountIdentity(ctx, domain.ScopeBuild, affinity); isolation != wantIsolation {
+				t.Fatalf("client isolation = %q, want %q", isolation, wantIsolation)
+			}
+			lease, configured, err := manager.AcquireIfConfigured(ctx, domain.ScopeBuild, affinity)
+			if err != nil || !configured {
+				t.Fatalf("configured=%v err=%v", configured, err)
+			}
+			defer lease.Release()
+			if lease.NodeID != manager.selectNode(nodes, affinity).ID || !strings.Contains(lease.ProxyURL, "AppsGlobal."+tt.wantAccount+":") {
+				t.Fatalf("unexpected node or proxy for affinity %q", affinity)
+			}
+		})
+	}
+}
+
 func TestLinkedProvidersSharePersistedResinIdentity(t *testing.T) {
 	cipher, err := security.NewCipher("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	if err != nil {

@@ -28,11 +28,15 @@ type Trace struct {
 
 type traceContextKey struct{}
 type accountContextKey struct{}
+type accountIdentity struct {
+	affinity string
+	proxy    string
+}
 type egressNodeContextKey struct{}
 type qualityProbeContextKey struct{}
 
-// WithAccount passes a stable Provider account identity to the egress layer. It is used only to render
-// authentication usernames for sticky proxies such as Resin and is never written to upstream headers or audit.
+// WithAccount passes a stable Provider account identity to the egress layer.
+// It is never written to upstream headers or audit.
 func WithAccount(ctx context.Context, provider string, accountID uint64) context.Context {
 	if ctx == nil || strings.TrimSpace(provider) == "" || accountID == 0 {
 		return ctx
@@ -40,8 +44,8 @@ func WithAccount(ctx context.Context, provider string, accountID uint64) context
 	return WithAccountIdentity(ctx, strings.TrimSpace(provider)+"_"+fmt.Sprintf("%d", accountID))
 }
 
-// WithCredential passes the stable egress identity of a weakly linked account to Build transport;
-// unlinked accounts retain the existing Provider+ID identity.
+// WithCredential preserves the stable identity of a linked account. Unlinked Build OAuth
+// accounts use a shorter proxy username while preserving their scheduling affinity.
 func WithCredential(ctx context.Context, credential accountdomain.Credential) context.Context {
 	identity := strings.TrimSpace(credential.EgressIdentity)
 	if identity == "" {
@@ -49,7 +53,15 @@ func WithCredential(ctx context.Context, credential accountdomain.Credential) co
 		if provider == "" {
 			provider = accountdomain.ProviderBuild
 		}
-		return WithEgressNode(WithAccount(ctx, string(provider), credential.ID), credential.EgressNodeID)
+		if ctx != nil && credential.Provider == accountdomain.ProviderBuild && credential.AuthType == accountdomain.AuthTypeOAuth && credential.ID != 0 {
+			ctx = context.WithValue(ctx, accountContextKey{}, accountIdentity{
+				affinity: fmt.Sprintf("%s_%d", provider, credential.ID),
+				proxy:    fmt.Sprintf("grok-%d", credential.ID),
+			})
+		} else {
+			ctx = WithAccount(ctx, string(provider), credential.ID)
+		}
+		return WithEgressNode(ctx, credential.EgressNodeID)
 	}
 	return WithEgressNode(WithAccountIdentity(ctx, identity), credential.EgressNodeID)
 }
@@ -109,19 +121,21 @@ func WithAccountIdentity(ctx context.Context, identity string) context.Context {
 	if ctx == nil || strings.TrimSpace(identity) == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, accountContextKey{}, strings.TrimSpace(identity))
+	identity = strings.TrimSpace(identity)
+	return context.WithValue(ctx, accountContextKey{}, accountIdentity{affinity: identity, proxy: identity})
 }
 
-func accountFromContext(ctx context.Context) string {
+func accountIdentityFromContext(ctx context.Context) accountIdentity {
 	if ctx == nil {
-		return ""
+		return accountIdentity{}
 	}
-	value, _ := ctx.Value(accountContextKey{}).(string)
-	return strings.TrimSpace(value)
+	value, _ := ctx.Value(accountContextKey{}).(accountIdentity)
+	return value
 }
 
-// AccountFromContext exposes the non-sensitive sticky account identity to
-// provider transports while keeping the context key private.
+func accountFromContext(ctx context.Context) string { return accountIdentityFromContext(ctx).affinity }
+
+// AccountFromContext exposes the non-sensitive scheduling identity to provider transports.
 func AccountFromContext(ctx context.Context) string { return accountFromContext(ctx) }
 
 // WithTrace creates or reuses a concurrency-safe egress selection trace for one gateway request.

@@ -4,18 +4,25 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	accountapp "github.com/chenyme/grok2api/backend/internal/application/account"
-	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
-	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
-	"github.com/chenyme/grok2api/backend/internal/infra/provider"
-	"github.com/chenyme/grok2api/backend/internal/infra/security"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	accountapp "github.com/chenyme/grok2api/backend/internal/application/account"
+	accountdomain "github.com/chenyme/grok2api/backend/internal/domain/account"
+	egressdomain "github.com/chenyme/grok2api/backend/internal/domain/egress"
+	infraegress "github.com/chenyme/grok2api/backend/internal/infra/egress"
+	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider"
+	"github.com/chenyme/grok2api/backend/internal/infra/security"
+	accounttransport "github.com/chenyme/grok2api/backend/internal/transport/http/account"
+	"github.com/gin-gonic/gin"
 )
 
 func TestPrepareImportedCredentialRefreshesRTOnlySeed(t *testing.T) {
@@ -69,9 +76,16 @@ func TestPrepareImportedCredentialRefreshesRTOnlySeed(t *testing.T) {
 
 func TestCredentialRefreshCallsOAuthAndPersistsRotationEndToEnd(t *testing.T) {
 	ctx := context.Background()
-	requests := 0
+	var requests atomic.Int32
+	var accountID atomic.Uint64
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		requests++
+		requests.Add(1)
+		wantProxyAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("AppsGlobal.grok-%d:proxy-test", accountID.Load())))
+		if request.URL.Host != "oauth.test" || request.URL.Path != "/token" || request.Header.Get("Proxy-Authorization") != wantProxyAuth {
+			t.Error("OAuth refresh did not use the persisted Build account's proxy identity")
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		if err := request.ParseForm(); err != nil {
 			t.Errorf("parse form: %v", err)
 			writer.WriteHeader(http.StatusBadRequest)
@@ -107,19 +121,42 @@ func TestCredentialRefreshCallsOAuthAndPersistsRotationEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter := NewAdapter(Config{}, cipher)
-	adapter.oauth.http = server.Client()
-	adapter.oauth.tokenURL = server.URL
-	repository := relational.NewAccountRepository(database)
-	credential, _, err := repository.UpsertByIdentity(ctx, accountdomain.Credential{
-		Provider: accountdomain.ProviderBuild, AuthType: accountdomain.AuthTypeOAuth, Name: "oauth-e2e", SourceKey: "oauth-e2e", OIDCClientID: "custom-client",
-		EncryptedAccessToken: accessEncrypted, EncryptedRefreshToken: refreshEncrypted, ExpiresAt: time.Now().UTC().Add(time.Hour), Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
+	proxyURL := strings.Replace(server.URL, "http://", "http://AppsGlobal.{account}:proxy-test@", 1)
+	encryptedProxy, err := cipher.Encrypt(proxyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	egressRepository := relational.NewEgressRepository(database)
+	node, err := egressRepository.CreateEgressNode(ctx, egressdomain.Node{
+		Name: "test-proxy", Scope: egressdomain.ScopeBuild, Enabled: true, Health: 1, EncryptedProxyURL: encryptedProxy,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := accountapp.NewService(repository, nil, nil, nil, provider.NewRegistry(adapter), cipher, nil)
-	refreshed, err := service.EnsureCredential(ctx, credential, true)
+	adapter := NewAdapter(Config{}, cipher)
+	adapter.SetEgress(infraegress.NewManager(egressRepository, cipher))
+	adapter.oauth.tokenURL = "http://oauth.test/token"
+	repository := relational.NewAccountRepository(database)
+	credential, _, err := repository.UpsertByIdentity(ctx, accountdomain.Credential{
+		Provider: accountdomain.ProviderBuild, AuthType: accountdomain.AuthTypeOAuth, Name: "oauth-e2e", SourceKey: "oauth-e2e", OIDCClientID: "custom-client",
+		EncryptedAccessToken: accessEncrypted, EncryptedRefreshToken: refreshEncrypted, ExpiresAt: time.Now().UTC().Add(time.Hour), Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
+		EgressNodeID: node.ID, EgressAssignmentMode: accountdomain.EgressAssignmentManual,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	accountID.Store(credential.ID)
+
+	service := accountapp.NewService(repository, relational.NewAuditRepository(database), nil, nil, provider.NewRegistry(adapter), cipher, nil)
+	router := gin.New()
+	accounttransport.NewHandler(service, nil).Register(router.Group("/api/admin/v1"))
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/admin/v1/accounts/%d/refresh-token", credential.ID), nil)
+	router.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("refresh-token status = %d", recorder.Code)
+	}
+	refreshed, err := repository.Get(ctx, credential.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,8 +168,8 @@ func TestCredentialRefreshCallsOAuthAndPersistsRotationEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if requests != 1 || storedAccess != "fresh-access" || storedRefresh != "rotated-rt" || refreshed.LastRefreshAt == nil {
-		t.Fatalf("requests=%d access=%q refresh=%q credential=%#v", requests, storedAccess, storedRefresh, refreshed)
+	if requests.Load() != 1 || storedAccess != "fresh-access" || storedRefresh != "rotated-rt" || refreshed.LastRefreshAt == nil || refreshed.EgressNodeID != node.ID {
+		t.Fatalf("rotation or egress binding did not persist, requests=%d", requests.Load())
 	}
 }
 

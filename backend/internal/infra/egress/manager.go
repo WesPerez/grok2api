@@ -1100,7 +1100,7 @@ func (m *Manager) leaseForNodeWithOptions(ctx context.Context, scope domain.Scop
 	proxyPool := selected.ProxyPool || sticky
 	freshTunnel := selected.ProxyPool && !sticky
 	if sticky {
-		accountKey := accountFromContext(ctx)
+		accountKey := accountIdentityFromContext(ctx).proxy
 		if accountKey == "" && strings.TrimSpace(affinity) != "" {
 			accountKey = string(scope) + "_" + strings.TrimSpace(affinity)
 		}
