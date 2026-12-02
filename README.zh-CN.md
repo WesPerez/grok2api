@@ -175,9 +175,9 @@ bootstrapAdmin:
 启动服务：
 
 ```bash
-docker compose pull
-docker compose up -d
-docker compose logs -f grok2api
+docker compose -f compose.container-example.yml pull
+docker compose -f compose.container-example.yml up -d
+docker compose -f compose.container-example.yml logs -f grok2api
 ```
 
 访问 `http://127.0.0.1:8000`。镜像已包含前端，SQLite 数据库与本地媒体保存在 Compose 数据卷中。
@@ -371,14 +371,14 @@ qualityGuard:
 `requestRetry` 在网关请求路径上生效，与 sidecar 探测/隔离相互独立。`config.example.yaml` 默认关闭；开启后只检查已完成、达到文本阈值且没有请求推理的纯文本响应。推理摘要、达到固定小 stub 下限的密文推理和工具调用会立即放行；网络到达速度、Token 比例和每 Token 密文字节数不用于判断质量。明确的上游失败保留原始错误，不记为缺思考；只有 usage、没有实际输出的响应仍算空流。观察期限到达后放行已有正文，不根据尚未到齐的元数据处罚账号。只有可安全重放的无状态请求才会换号；账号绑定状态和有副作用的 hosted tools 不跨账号重放。最终按 `onExhausted` 返回 `503 quality_degraded` 或放出当前响应；上下文压缩、图片、视频和 ForcedEgress 探针保持豁免。 内置默认将 `enabled`、`autoDisable` 均设为关闭；显式开启 `autoDisable` 会同时启用请求内检测，并在明确缺推理或达到配置吞吐阈值时停用账号。关闭后恢复 YAML 的 `enabled` 策略；输出吞吐惩罚与完成纯文本的缺推理分类分别处理。
 
 ```bash
-docker compose --profile quality-guard up -d --build
+docker compose -f compose.container-example.yml --profile quality-guard up -d --build
 ```
 
 曾使用预览版 `clientKeyID` 配置的现有部署可以直接升级：该字段会被兼容读取但不再使用，可安全删除；原来手工创建的探测 Key 不会被程序擅自删除。
 
-后续修改该配置时，执行 `docker compose --profile quality-guard restart grok2api egress-quality-guard` 使基础配置重新加载；管理页面中的策略调整仍支持热加载。
+后续修改该配置时，执行 `docker compose -f compose.container-example.yml --profile quality-guard restart grok2api egress-quality-guard` 使基础配置重新加载；管理页面中的策略调整仍支持热加载。
 
-普通的 `docker compose up -d` 不会启动守护程序，也不会产生主动探测流量。sidecar 只从主程序获得权限受限的内部凭据，不保存或使用管理员密码。启用自动隔离前请先阅读上面的详细说明。
+普通的 `docker compose -f compose.container-example.yml up -d` 不会启动守护程序，也不会产生主动探测流量。sidecar 只从主程序获得权限受限的内部凭据，不保存或使用管理员密码。启用自动隔离前请先阅读上面的详细说明。
 
 Resin 用户名支持 `{account}`：
 
@@ -391,7 +391,7 @@ socks5h://Default.{account}:RESIN_PROXY_TOKEN@resin:2260
 如需自动维护 Web/Console Cloudflare Clearance：
 
 ```bash
-docker compose --profile flaresolverr up -d
+docker compose -f compose.container-example.yml --profile flaresolverr up -d
 ```
 
 随后在 **运行设置 → 媒体与网络 → Clearance** 填写 `http://flaresolverr:8191`，并选择一种托管模式：
@@ -419,7 +419,7 @@ docker compose --profile flaresolverr up -d
 PostgreSQL 凭据可以通过环境变量注入，无需写入 `config.yaml`：
 
 ```bash
-GROK2API_DATABASE_URL='postgresql://user:password@host:5432/grok2api?sslmode=require' docker compose up -d
+GROK2API_DATABASE_URL='postgresql://user:password@host:5432/grok2api?sslmode=require' docker compose -f compose.container-example.yml up -d
 ```
 
 非空的 `GROK2API_DATABASE_URL` 会覆盖 `database.postgres.dsn` 并自动选择 `postgres`；空值不会覆盖 YAML。支持 `postgres://` 和 `postgresql://`，SQLAlchemy 的 `postgresql+asyncpg://` 会返回格式迁移提示。程序不会隐式读取通用的 `DATABASE_URL`；平台只提供该变量时，可在部署清单中显式映射为 `GROK2API_DATABASE_URL: "${DATABASE_URL}"`。数据库配置优先级为：内置默认值 < `config.yaml` < `GROK2API_DATABASE_URL`。当前 CLI 没有数据库覆盖参数。

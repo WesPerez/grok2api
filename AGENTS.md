@@ -23,7 +23,7 @@
 - 历史重组先保存旧源码恢复引用并核对远端旧 SHA，使用精确 lease；旧提交到新职责映射留在部署文档。清理临时分支前核对独有提交、会话归属和实际运行引用。
 - 编辑规范目录或隔离工作树 → 本地提交 → 推送 `mine` → `gci build mine-image.yml --ref mine` 复用自动请求 → 最终 SHA 的 hosted CI 验收 → 已登记锁内发布。所有编译与依赖安装仍在 GitHub-hosted CI。
 - 发布远端最终分支后，核对 `/root/grok2api` 未提交内容及其他工作树占用，fetch 并将干净规范目录同步到已确认 `origin/mine` 的完整 SHA。记录本地 HEAD、远端 SHA、纯上游 main 和工作区状态；源码同步与运行镜像部署分别核对，不能只拉 CI 镜像就宣称源码已经同步。
-- 本机镜像只保正在运行版本；3 分钟健康观察和每 15 分钟统一回收器均复用既有发布锁。源码恢复引用、业务数据和凭据恢复链单独保护。
+- 生产使用 `grok2api.service`，运行 MINE CI 导出的原生发布包。安装的 `/usr/local/sbin/grok2api-native-release` 持有 `/run/lock/grok2api-deploy.lock`，切换后观察健康 3 分钟。业务数据和凭据按原生恢复链保护。
 
 ### 升级回归要求
 

@@ -194,6 +194,8 @@ def authenticated_smoke():
 
 
 def main():
+    if Path('/etc/systemd/system/grok2api.service').exists():
+        raise SystemExit('Docker publishing is retired on this host; use grok2api-native-release.')
     assert sys.argv[1:] == [str(ROOT), 'docker-compose.yml', 'grok2api', LOCK], 'Fixed transaction contract required'
     assert os.geteuid() == 0 and os.environ.get('GROK_RELEASE_LOCK_FD') == '9'
     assert os.fstat(9).st_ino == os.stat(LOCK).st_ino and os.fstat(9).st_dev == os.stat(LOCK).st_dev

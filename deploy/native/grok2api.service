@@ -1,0 +1,28 @@
+[Unit]
+Description=Grok2API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=grok2api
+Group=grok2api
+WorkingDirectory=/var/lib/grok2api
+Environment=TZ=Asia/Shanghai GROK2API_QUALITY_GUARD_DIR=/var/lib/grok2api/quality
+LoadCredential=config.yaml:/root/grok2api/config.yaml
+ExecStart=/opt/grok2api/current/grok2api --config /var/lib/grok2api/config.yaml --listen 127.0.0.1:18000
+ReadWritePaths=/var/lib/grok2api/data /var/lib/grok2api/quality
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+UMask=0077
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

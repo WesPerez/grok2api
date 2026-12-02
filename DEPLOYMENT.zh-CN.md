@@ -5,7 +5,7 @@
 
 源码基线为 chenyme/grok2api main `8535932b0783db2033657f36e2e1a84196c4e151`（v3.1.8）。
 `main` 保持纯上游，`mine` 保留下述定制并作为默认分支。
-保留 `/grok2api` 前端路径和独立 Docker 网络，以及 Grok 4.7 的四档推理、500k 上下文、
+保留 `/grok2api` 前端路径，以及 Grok 4.7 的四档推理、500k 上下文、
 图片能力及官方价卡。推理菜单优先使用 Build 模型目录，静态能力作回退。模型从 Build `/models` 发现，
 不把 4.7 自动伪装成 4.6，也不为旧版本猜测兼容路由。
 
@@ -14,50 +14,34 @@
 推送 `mine` 后由独立 `MINE Image`（`mine-image.yml`）工作流执行后端测试、vet、Swagger 校验、前端 test/lint/build，
 再发布 `ghcr.io/wesperez/grok2api:sha-<40位提交>`。部署必须核对镜像 revision 并锁定 digest。
 同一工作流允许在 `mine` 手动触发完整验证与发布，便于恢复未触发的 fork 工作流；其它分支手动触发只构建验证。
-本机禁止安装/下载项目依赖、编译、构建及打包；测试与构建仅运行在 GitHub-hosted CI，详见 [AGENTS.md](AGENTS.md)。Compose 必须从 `/root/grok2api` 读取原有 `.env` 和 `config.yaml`，
-保留 `GROK2API_PORT=127.0.0.1:18000`，不得在临时源码工作树直接启动默认 Compose。
+依赖安装、测试、编译与打包由 GitHub-hosted CI 执行，详见 [AGENTS.md](AGENTS.md)。
+验收后的镜像导出 `native-runtime` 产物，含已编译的 Linux amd64 后端、前端目录和镜像身份。
+本机由 `grok2api.service` 运行 `/opt/grok2api/current/grok2api`，监听 `127.0.0.1:18000`。
+systemd 从 `/root/grok2api/config.yaml` 加载配置凭据。SQLite 和媒体位于
+`/var/lib/grok2api/data`，质量守护状态位于 `/var/lib/grok2api/quality`。
 
-本机手工发布使用 `/opt/server-scheduled-tasks/runtimes/storage-maintenance/current/release-retention/compose-release.sh grok2api`
-调用既有 Compose 的 `pull` / `up -d --no-build --pull never`，与宿主回收器共用
-`/run/lock/grok2api-deploy.lock`。宿主 [release-retention](https://github.com/WesPerez/server-scheduled-tasks/tree/main/tasks/release-retention)
-每 15 分钟保护实际运行容器的 image ID，并在发布/健康观察 3 分钟后回收旧镜像。
-本机仅保在用版本，不维持 previous、旧 pin 或镜像回滚副本；源码、数据和凭据恢复链单独保留。
-
-正式 wrapper 固定读取 `docker-compose.yml`，不会自动合并 override。本文件已将生产
-`grok2api_internal` 网络、`172.30.0.2` 固定地址及 `json-file` 的 `20m × 3` 轮转配置
-归入主 Compose；旧 `docker-compose.override.yml` 已退役。发布前在同步后的规范目录，
-通过下列正式入口的 `config --format json` 核对解析配置，仅显示服务的网络、端口、卷和日志字段。
-确认镜像为本次验收的 digest，端口、数据挂载、网络/IPAM、地址与日志限额均匹配现有容器。
+推送后复用自动 CI 请求，等待原 request ID 发布，然后运行安装的原生更新入口。
 
 ```bash
-/opt/server-scheduled-tasks/runtimes/storage-maintenance/current/release-retention/compose-release.sh grok2api config --format json | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["services"]["grok2api"]; print(json.dumps({"service": {k:s.get(k) for k in ("image","networks","ports","volumes","logging")}, "networks":d.get("networks")}, indent=2))'
-/opt/server-scheduled-tasks/runtimes/storage-maintenance/current/release-retention/compose-release.sh grok2api pull grok2api
-/opt/server-scheduled-tasks/runtimes/storage-maintenance/current/release-retention/compose-release.sh grok2api up -d --pull never --wait --wait-timeout 180 grok2api
+gci build mine-image.yml --ref mine
+/usr/local/sbin/grok2api-native-release --sha FULL_SHA --request ORIGINAL_REQUEST_ID
 ```
 
-wrapper 为每次调用取得登记发布锁，并强制 `up --no-build`。发布命令指定 `grok2api`，
-不启用 `quality-guard` profile；可选 egress sidecar 的 build 定义只可在远程构建环境使用。
-本机若要新增该 sidecar，须另行验证 hosted 镜像并登记部署合同，不能执行上游 build 示例。
-
-2026-11-22 候选使用合成环境及 `--env-file /dev/null` 做静态 Compose 解析，网络、固定地址、
-日志限额、端口和卷名与实际运行容器一致；默认服务列表只有 `grok2api`。该解析不启动服务，
-不替代修改后最终 SHA 的 hosted CI 与正式发布验收。
-
-升级前用 SQLite backup API 保存一致的数据库副本，并将配置、原源码 SHA 和镜像 digest 身份
-记录放入权限 0700 的恢复目录。恢复需核对数据库、加密配置和程序版本兼容性；必要镜像从
-已验证远端摘要取得，不在本机额外保旧镜像。不要让旧程序打开已升级数据库。凭据、数据库
-和完整上游响应禁止入库。
+更新器持有 `/run/lock/grok2api-deploy.lock`，核对 push 来源、完整 SHA、CI 作业和产物摘要，
+先对独立 SQLite 副本演练，再停旧进程、保存一致快照和配置、切换 release 链接并启动。
+检查健康、就绪和前端资源三分钟后记录成功。发布回执与快照位于 `/var/lib/grok2api-deploy/native`。
+候选进程启动后若验收失败，保留候选写入和启动前快照供恢复核对。
+凭据、数据库和完整上游响应禁止入库。旧 Compose 入口退役，`compose.container-example.yml`
+仅供其他容器部署环境使用。
 
 ## 出口契约
 
-容器地址为 `172.30.0.2`，节点 1 的代理模板是
+节点 1 的代理模板是
 `socks5h://AppsGlobal.{account}:<secret>@172.17.0.1:10834`。不同账号生成不同身份，
 同一账号复用稳定 lease；不保证每个账号独占一个公网 IP。
 
-10834 是 Resin 的 NAT 虚拟入口，当前蓝绿目标为 10835/10836。UFW 在 DNAT 后检查目标端口，
-所以必须仅放行 grok2api 网桥上来自 `172.30.0.2`、到 `172.17.0.1:10835:10836` 的 TCP 流量。
-2026-09-22 的刷新超时源于缺少此规则。网桥重建后要核对接口名并同步规则；不得向公网开放
-代理端口。验收包括容器内 TCP 连通、管理员出口测试、凭据刷新和不同账号的 Resin lease。
+10834 是 Resin 的 NAT 虚拟入口，宿主 `OUTPUT` 规则把本地连接转发至当前 10835/10836 槽位。
+验收包括宿主入口连通、管理员出口测试、凭据刷新和不同账号的 Resin lease。
 
 ## 质量保护
 
@@ -82,7 +66,7 @@ Nginx 动态端口映射及本地 protected-retry middleware 均退役。Nginx �
 
 ## 验收
 
-- 确认 `/healthz`、`/readyz`、前端子路径及镜像 revision。
+- 确认 `/healthz`、`/readyz`、前端子路径和发布回执的完整 SHA 与产物摘要。
 - 刷新账号凭据、额度和模型目录，分别记录有效、停用、失效凭据和额度不足数量。
 - 管理端「检测账号」固定检测 `grok-4.7`，模型级拒绝/额度阻断也按 `grok-4.7` 保存。
   Build 余额快照是按需更新的，验证额度前显式调用目标账号 `refresh-billing`；已有快照
@@ -104,7 +88,7 @@ Codex 客户端验收需要另用真实客户端，并核对 Router 审计中的
 
 当前上游基线 `8535932b0783db2033657f36e2e1a84196c4e151`。个性化归并为部署与子路径、账号与模型能力、网关流式质量恢复三项职责。旧主线 `62dc5592` 和测试分支 `e18ce68f` 的有效改动映射见下表；现存 refs 中没有原文所称 `archive/pre-governance-20260922`，因此清理前必须另行建立并核对真实源码恢复引用。
 
-普通日志优先使用应用原生保留策略；容器输出最多 20 MiB × 3。凭据保存在仓库外的 root 私有目录，禁止提交到公开 fork。
+普通日志使用应用原生保留策略，进程输出由 systemd journal 收集。部署配置中的凭据由 root 读取并通过 systemd 凭据机制交给服务。
 
 
 ### 2026-11-22 上游整合与最终验收

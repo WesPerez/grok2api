@@ -1,5 +1,6 @@
 name: grok2api
 
+# Optional container deployment. Production on this host uses grok2api.service.
 services:
   grok2api:
     container_name: grok2api

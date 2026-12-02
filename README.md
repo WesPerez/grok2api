@@ -186,9 +186,9 @@ bootstrapAdmin:
 Start the service:
 
 ```bash
-docker compose pull
-docker compose up -d
-docker compose logs -f grok2api
+docker compose -f compose.container-example.yml pull
+docker compose -f compose.container-example.yml up -d
+docker compose -f compose.container-example.yml logs -f grok2api
 ```
 
 Open `http://127.0.0.1:8000`. The image already includes the frontend; SQLite data and local media are stored in the Compose volume.
@@ -403,16 +403,16 @@ qualityGuard:
 `requestRetry` runs on the gateway request path and is independent of the sidecar. `config.example.yaml` keeps `enabled: false`; set it true to check completed text-only responses that lack requested reasoning. Reasoning summaries, opaque reasoning above the fixed stub limit, and tool calls release the held prefix immediately. Arrival speed, token ratios and ciphertext bytes per token are not quality tests. Explicit upstream failures pass through without becoming missing-thinking strikes, and usage-only empty responses remain errors. At the hold deadline, visible output is released rather than judging unfinished metadata. Only replay-safe stateless requests may try another account after a completed response fails the optional check; account-bound state and side-effecting hosted tools are never replayed. `onExhausted` returns `503 quality_degraded` or releases that held body. Context compaction, image, video, and ForcedEgress probes stay exempt. Built-in defaults keep both `enabled` and `autoDisable` false. Opt-in `autoDisable` also enables request-path detection and disables an account on a confirmed missing-reasoning or configured output-speed hit; turning it off restores the YAML `enabled` policy. Output-speed penalties are separate from the completed-text reasoning classifier.
 
 ```bash
-docker compose --profile quality-guard up -d --build
+docker compose -f compose.container-example.yml --profile quality-guard up -d --build
 ```
 
 Existing preview deployments that still contain `clientKeyID` can upgrade
 directly. The field is accepted for compatibility but ignored and can be
 removed; any manually created probe key is intentionally left untouched.
 
-After changing this configuration, run `docker compose --profile quality-guard restart grok2api egress-quality-guard` to reload the base settings; policy edits made in the admin page still hot-reload.
+After changing this configuration, run `docker compose -f compose.container-example.yml --profile quality-guard restart grok2api egress-quality-guard` to reload the base settings; policy edits made in the admin page still hot-reload.
 
-The normal `docker compose up -d` command does not start the guard or generate
+The normal `docker compose -f compose.container-example.yml up -d` command does not start the guard or generate
 probe traffic. The sidecar receives a narrowly scoped internal credential from
 the main service and never stores or uses the administrator password. See the
 linked guide before enabling automatic quarantine.
@@ -428,7 +428,7 @@ The placeholder becomes a stable anonymous identity. Linked Web, Build, and Cons
 For managed Web/Console Cloudflare Clearance:
 
 ```bash
-docker compose --profile flaresolverr up -d
+docker compose -f compose.container-example.yml --profile flaresolverr up -d
 ```
 
 Then use `http://flaresolverr:8191` under **Runtime Settings → Media & Network → Clearance** and select one of the managed modes:
@@ -458,7 +458,7 @@ Multi-instance deployments require a unique `deployment.instanceID` per replica,
 PostgreSQL credentials can be injected without storing them in `config.yaml`:
 
 ```bash
-GROK2API_DATABASE_URL='postgresql://user:password@host:5432/grok2api?sslmode=require' docker compose up -d
+GROK2API_DATABASE_URL='postgresql://user:password@host:5432/grok2api?sslmode=require' docker compose -f compose.container-example.yml up -d
 ```
 
 A non-empty `GROK2API_DATABASE_URL` overrides `database.postgres.dsn` and automatically selects the `postgres` driver. An empty value is ignored. Supported URL schemes are `postgres://` and `postgresql://`; SQLAlchemy's `postgresql+asyncpg://` form is rejected with a migration hint. The application does not implicitly read the generic `DATABASE_URL`; platforms that provide it can map it explicitly with `GROK2API_DATABASE_URL: "${DATABASE_URL}"`. Database configuration precedence is built-in defaults, `config.yaml`, then `GROK2API_DATABASE_URL`. The current CLI has no database override.

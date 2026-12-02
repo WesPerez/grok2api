@@ -1,0 +1,258 @@
+#!/usr/bin/python3
+"""Install a Grok2API runtime from an accepted hosted CI request."""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+import zipfile
+from contextlib import closing
+from fcntl import LOCK_EX, LOCK_NB, flock
+from pathlib import Path
+from pwd import getpwnam
+
+REPO = 'WesPerez/grok2api'
+SOURCE = Path('/root/grok2api')
+INSTALL = Path('/opt/grok2api')
+STATE = Path('/var/lib/grok2api')
+RECEIPTS = Path('/var/lib/grok2api-deploy/native')
+DATABASE = STATE / 'data/backend.db'
+CONFIG = SOURCE / 'config.yaml'
+LOCK = Path('/run/lock/grok2api-deploy.lock')
+SERVICE = 'grok2api.service'
+BASE = 'http://127.0.0.1:18000'
+
+
+def command(*args, **kwargs):
+    return subprocess.check_output(args, timeout=kwargs.pop('timeout', 120), **kwargs)
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def receipt(path, record):
+    temporary = path.with_suffix('.next')
+    with temporary.open('w') as stream:
+        json.dump(record, stream, indent=2)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def verified_archive(request, sha, work):
+    evidence = json.loads(command(
+        '/usr/bin/python3', '-B', '/usr/local/lib/github-ci-fallback/router_client.py',
+        'verified', '--repo', REPO, '--workflow', '.github/workflows/mine-image.yml',
+        '--ref', 'refs/heads/mine', '--event', 'push', '--sha', sha, '--request', request,
+        '--require-job', 'Verify', '--require-job', 'Merge image',
+    ))
+    require(evidence['source']['sha'] == evidence['builder']['sha'] == sha, 'CI SHA mismatch')
+    artifact, = [item for item in evidence['artifacts'] if item['name'] == 'native-runtime']
+    archive_path = work / 'native-runtime.zip'
+    with archive_path.open('wb') as stream:
+        subprocess.run(('gh', 'api', artifact['download_path'], '-H', 'Accept: application/octet-stream'),
+                       stdout=stream, check=True, timeout=120)
+    require(archive_path.stat().st_size == artifact['size'] and
+            'sha256:' + sha256(archive_path) == artifact['digest'], 'CI artifact size or digest mismatch')
+    with zipfile.ZipFile(archive_path) as bundle:
+        require(bundle.namelist() == ['native-runtime.tar.gz'], 'Unexpected artifact contents')
+        with bundle.open('native-runtime.tar.gz') as archive:
+            target = work / 'runtime'
+            target.mkdir()
+            with tarfile.open(fileobj=archive, mode='r|gz') as tar:
+                for member in tar:
+                    name = Path(member.name)
+                    require(not name.is_absolute() and '..' not in name.parts
+                            and (member.isfile() or member.isdir()), 'Unsafe runtime entry')
+                    require(name in {Path('.'), Path('grok2api'), Path('VERSION'), Path('identity.json'),
+                                      Path('frontend')}
+                            or name.is_relative_to('frontend/dist'), 'Unexpected runtime entry')
+                    tar.extract(member, target, filter='data')
+    identity = json.loads((target / 'identity.json').read_text())
+    require(identity['revision'] == sha and identity['image'] == 'ghcr.io/wesperez/grok2api'
+            and re.fullmatch(r'sha256:[0-9a-f]{64}', identity['digest']), 'Runtime image identity mismatch')
+    require(os.access(target / 'grok2api', os.X_OK) and (target / 'frontend/dist/index.html').is_file()
+            and (target / 'VERSION').is_file(), 'Runtime is incomplete')
+    return target, identity, artifact['digest'], evidence['builder']
+
+
+def snapshot(source, destination):
+    with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as live:
+        with closing(sqlite3.connect(destination)) as copy:
+            live.backup(copy)
+            require(copy.execute('PRAGMA integrity_check').fetchone() == ('ok',), 'SQLite integrity check failed')
+            require(not copy.execute('PRAGMA foreign_key_check').fetchone(), 'SQLite foreign key check failed')
+            copy.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    with destination.open('rb') as stream:
+        os.fsync(stream.fileno())
+
+
+def sha256(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def rehearse(binary):
+    # Schema-only mode opens the isolated DB and never initializes upstream providers.
+    service_user = getpwnam('grok2api')
+    with tempfile.TemporaryDirectory(prefix='.schema-', dir=STATE) as tmp:
+        work = Path(tmp)
+        database = work / 'backend.db'
+        config = work / 'schema.yaml'
+        snapshot(DATABASE, database)
+        config.write_text('database:\n  driver: sqlite\n  sqlite:\n    path: ./backend.db\n'
+                          'secrets:\n  jwtSecret: ' + secrets.token_hex(32) +
+                          '\n  credentialEncryptionKey: ' + base64.b64encode(secrets.token_bytes(32)).decode() + '\n')
+        for item in (work, database, config, *work.glob('backend.db-*')):
+            os.chown(item, service_user.pw_uid, service_user.pw_gid)
+        args = ('/usr/bin/setpriv', '--reuid=grok2api', '--regid=grok2api', '--clear-groups',
+                str(binary), '--config', str(config), '--schema-only')
+        command(*args, cwd=work, stderr=subprocess.PIPE)
+        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as db:
+            require(db.execute('PRAGMA integrity_check').fetchone() == ('ok',), 'Rehearsal integrity check failed')
+            require(not db.execute('PRAGMA foreign_key_check').fetchone(), 'Rehearsal foreign key check failed')
+        command(*args, cwd=work, stderr=subprocess.PIPE)
+
+
+def health():
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for path, key in (('/healthz', 'ok'), ('/readyz', 'ready')):
+        with opener.open(BASE + path, timeout=5) as response:
+            require(response.status == 200 and json.load(response).get(key) is True, f'{path} failed')
+    with opener.open(BASE + '/', timeout=5) as response:
+        html = response.read().decode()
+    files = re.findall(r'<script[^>]+src="(/grok2api/assets/[^"?]+\.js)"', html)
+    require(files, 'Frontend entrypoint is missing')
+    for filename in files:
+        with opener.open(BASE + filename.removeprefix('/grok2api'), timeout=5) as response:
+            require(response.status == 200 and len(response.read()) > 100, 'Frontend asset failed')
+
+
+def await_health():
+    deadline = time.monotonic() + 45
+    while True:
+        try:
+            health()
+            return
+        except (OSError, ValueError, RuntimeError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(1)
+
+
+def select(target):
+    link = INSTALL / '.current.next'
+    link.unlink(missing_ok=True)
+    link.symlink_to(target)
+    link.replace(INSTALL / 'current')
+
+
+def release(request, sha):
+    require(os.geteuid() == 0, 'Run the publisher as root')
+    os.umask(0o077)
+    fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd) as lock:
+        flock(lock, LOCK_EX | LOCK_NB)
+        RECEIPTS.mkdir(exist_ok=True)
+        transaction = RECEIPTS / 'transaction.json'
+        if transaction.is_file():
+            require(json.loads(transaction.read_text())['state'] in ('deployed', 'rolled_back'),
+                    'Reconcile the existing release transaction before another deployment')
+        previous = Path(os.readlink(INSTALL / 'current'))
+        require(re.fullmatch(r'releases/[0-9a-f]{40}', str(previous)), 'Unexpected current runtime path')
+        if previous.name == sha:
+            health()
+            return
+        head = command('git', '-C', str(SOURCE), 'ls-remote', 'origin', 'refs/heads/mine').decode().split()
+        require(head == [sha, 'refs/heads/mine'], 'Requested SHA differs from the production branch tip')
+        require(subprocess.run(('git', '-C', str(SOURCE), 'merge-base', '--is-ancestor', previous.name, sha)).returncode == 0,
+                'Release does not advance current source history or the checkout needs fetching')
+        health()
+        new = INSTALL / 'releases' / sha
+        require(not new.exists(), 'Candidate release directory already exists')
+        with tempfile.TemporaryDirectory(prefix='.prepare-', dir=INSTALL) as work:
+            runtime, identity, digest, builder = verified_archive(request, sha, Path(work))
+            for file in runtime.rglob('*'):
+                file.chmod(0o755 if file.is_dir() or file.name == 'grok2api' else 0o644)
+            runtime.chmod(0o755)
+            runtime.rename(new)
+        try:
+            rehearse(new / 'grok2api')
+        except BaseException:
+            shutil.rmtree(new)
+            raise
+        backup = RECEIPTS / ('recovery-' + sha)
+        backup.mkdir()
+        record = {'state': 'stopping', 'sourceSha': sha, 'previous': previous.name, 'request': request,
+                  'image': identity, 'artifactDigest': digest, 'ci': builder, 'recovery': str(backup)}
+        receipt(transaction, record)
+        writer_requested = False
+        try:
+            command('systemctl', 'stop', SERVICE)
+            snapshot(DATABASE, backup / 'backend.db')
+            shutil.copy2(CONFIG, backup / 'config.yaml')
+            shutil.copytree(STATE / 'quality', backup / 'quality')
+            receipt(backup / 'manifest.json', {
+                'previous': previous.name,
+                'files': {str(path.relative_to(backup)): sha256(path)
+                          for path in backup.rglob('*') if path.is_file()},
+            })
+            select(Path('releases') / sha)
+            record['state'] = 'candidate_starting'
+            receipt(transaction, record)
+            writer_requested = True
+            command('systemctl', 'start', SERVICE)
+            await_health()
+            for _ in range(36):
+                time.sleep(5)
+                health()
+            record['state'] = 'deployed'
+            receipt(RECEIPTS / 'deployed.json', record)
+            receipt(transaction, record)
+        except BaseException:
+            if writer_requested:
+                record['state'] = 'recovery_required'
+                receipt(transaction, record)
+                command('systemctl', 'stop', SERVICE)
+                snapshot(DATABASE, backup / 'candidate-post-start.db')
+            else:
+                select(previous)
+                command('systemctl', 'start', SERVICE)
+                await_health()
+                record['state'] = 'rolled_back'
+                receipt(transaction, record)
+            raise
+        print(f'Running {sha} from CI {request}')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--request', required=True, help='Original gci request ID')
+    parser.add_argument('--sha', required=True, help='Full production branch SHA')
+    args = parser.parse_args()
+    if not re.fullmatch(r'[a-f0-9]{40}', args.sha):
+        parser.error('--sha must be the full lowercase Git SHA')
+    try:
+        release(args.request, args.sha)
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
+        print(f'Grok2API release failed: {error}', file=sys.stderr)
+        raise SystemExit(1)

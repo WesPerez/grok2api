@@ -270,13 +270,26 @@ jobs:
           candidate=$(python3 -c 'import json; print(json.load(open("image-metadata.json"))["digest"])')
           sudo python3 -B tests/schema_release_smoke.py "$IMAGE_NAME@$candidate"
 
-      - name: Package verified release transaction
+      - name: Export the accepted native runtime
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
         run: |
-          tar -czf release-tools.tar.gz --transform='s,^deploy/,release-tools/,' deploy/release-transaction.py
+          set -euo pipefail
+          candidate=$(jq -er .digest image-metadata.json)
+          docker pull --platform linux/amd64 "$IMAGE_NAME@$candidate"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE_NAME@$candidate")" = "$GITHUB_SHA"
+          container=$(docker create --platform linux/amd64 --entrypoint /app/grok2api "$IMAGE_NAME@$candidate")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir -p native-runtime/frontend
+          docker cp "$container:/app/grok2api" native-runtime/grok2api
+          docker cp "$container:/app/VERSION" native-runtime/VERSION
+          docker cp "$container:/app/frontend/dist" native-runtime/frontend/dist
+          install -m 0644 image-metadata.json native-runtime/identity.json
+          tar -czf native-runtime.tar.gz -C native-runtime .
       - uses: actions/upload-artifact@v4
         with:
-          name: release-tools
-          path: release-tools.tar.gz
+          name: native-runtime
+          path: native-runtime.tar.gz
           if-no-files-found: error
 
       - name: Publish accepted production aliases
