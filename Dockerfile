@@ -1,6 +1,7 @@
 ARG NODE_VERSION=26.12.1
 ARG GO_VERSION=1.26.10
 ARG ALPINE_VERSION=3.23
+ARG FRONTEND_SOURCE=frontend-builder
 
 FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine AS frontend-builder
 
@@ -23,6 +24,11 @@ RUN --mount=type=cache,id=grok2api-tsc,target=/src/frontend/.cache,sharing=locke
     pnpm build
 
 
+FROM scratch AS frontend-prebuilt
+COPY frontend/dist /src/frontend/dist
+
+FROM ${FRONTEND_SOURCE} AS frontend-assets
+
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS backend-builder
 
 ARG TARGETOS
@@ -32,14 +38,12 @@ WORKDIR /src/backend
 RUN apk add --no-cache ca-certificates git
 
 COPY backend/go.mod backend/go.sum ./
-RUN --mount=type=cache,id=grok2api-go-mod,target=/go/pkg/mod,sharing=locked \
-    go mod download
+RUN go mod download
 
 COPY backend/cmd ./cmd
 COPY backend/internal ./internal
 COPY backend/docs/docs.go ./docs/docs.go
-RUN --mount=type=cache,id=grok2api-go-mod,target=/go/pkg/mod,sharing=locked \
-    --mount=type=cache,id=grok2api-go-build,target=/root/.cache/go-build,sharing=locked \
+RUN --mount=type=cache,id=grok2api-go-build,target=/root/.cache/go-build,sharing=locked \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/grok2api ./cmd/grok2api
 
@@ -62,7 +66,7 @@ RUN apk add --no-cache 'ca-certificates-bundle>=20261020-r0' ca-certificates su-
 WORKDIR /app
 
 COPY --from=backend-builder --chmod=0755 /out/grok2api /app/grok2api
-COPY --from=frontend-builder /src/frontend/dist /app/frontend/dist
+COPY --from=frontend-assets /src/frontend/dist /app/frontend/dist
 COPY VERSION /app/VERSION
 COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/grok2api-entrypoint
 
