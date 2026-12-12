@@ -27,7 +27,7 @@ gci build mine-image.yml --ref mine
 /usr/local/sbin/grok2api-native-release --sha FULL_SHA --request ORIGINAL_REQUEST_ID
 ```
 
-更新器持有 `/run/lock/grok2api-deploy.lock`，核对 push 来源、完整 SHA、CI 作业和产物摘要，
+更新器持有 `/run/lock/grok2api-deploy.lock`，核对 mine 的 push 或显式 workflow_dispatch 原请求、完整 SHA、CI 作业和产物摘要，
 先对独立 SQLite 副本演练，再停旧进程、保存一致快照和配置、切换 release 链接并启动。
 检查健康、就绪和前端资源三分钟后记录成功。发布回执与快照位于 `/var/lib/grok2api-deploy/native`。
 候选进程启动后若验收失败，保留候选写入和启动前快照供恢复核对。

@@ -76,6 +76,8 @@ jobs:
       working-directory: frontend
       run: pnpm lint
       if: inputs.extended == true
+    - name: Verify native release source contract
+      run: python3 -B tests/native_release_contract.py
     - name: Build frontend
       working-directory: frontend
       run: pnpm build

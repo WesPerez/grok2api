@@ -62,10 +62,14 @@ def verified_archive(request, sha, work):
     evidence = json.loads(command(
         '/usr/bin/python3', '-B', '/usr/local/lib/github-ci-fallback/router_client.py',
         'verified', '--repo', REPO, '--workflow', '.github/workflows/mine-image.yml',
-        '--ref', 'refs/heads/mine', '--event', 'push', '--sha', sha, '--request', request,
+        '--ref', 'refs/heads/mine', '--sha', sha, '--request', request,
         '--require-job', 'Verify', '--require-job', 'Merge image',
     ))
-    require(evidence['source']['sha'] == evidence['builder']['sha'] == sha, 'CI SHA mismatch')
+    source = evidence['source']
+    require(source['repository'] == REPO and source['ref'] == 'refs/heads/mine'
+            and source['workflow_path'] == '.github/workflows/mine-image.yml'
+            and source['event'] in ('push', 'workflow_dispatch'), 'Unexpected release source')
+    require(source['sha'] == evidence['builder']['sha'] == sha, 'CI SHA mismatch')
     artifact, = [item for item in evidence['artifacts'] if item['name'] == 'native-runtime']
     archive_path = work / 'native-runtime.zip'
     with archive_path.open('wb') as stream:
